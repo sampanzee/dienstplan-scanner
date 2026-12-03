@@ -17,7 +17,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -74,6 +76,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -316,6 +319,7 @@ fun ReviewScreen(
     var pickCalendar by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
+    var zoom by remember { mutableStateOf<DayEntry?>(null) }
     val byId = dienste.associateBy { it.id }
     val ym = YearMonth.of(scan.year, scan.month)
 
@@ -368,6 +372,7 @@ fun ReviewScreen(
         }
     )
 
+    Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = {
@@ -393,7 +398,7 @@ fun ReviewScreen(
         }
         LazyColumn(Modifier.weight(1f)) {
             itemsIndexed(scan.entries) { i, e ->
-                DayRow(scan, e, byId[e.dienstId ?: ""]) { editIndex = i }
+                DayRow(scan, e, byId[e.dienstId ?: ""], onZoom = { zoom = it }) { editIndex = i }
                 HorizontalDivider()
             }
         }
@@ -408,6 +413,8 @@ fun ReviewScreen(
                 modifier = Modifier.weight(1f)
             ) { Text(if (busy) "Wird eingetragen …" else "In Kalender eintragen") }
         }
+    }
+    zoom?.let { ZoomOverlay(it) }
     }
 
     if (editIndex >= 0 && editIndex < scan.entries.size) {
@@ -452,7 +459,7 @@ fun ReviewScreen(
 }
 
 @Composable
-fun DayRow(scan: ScanState, e: DayEntry, d: Dienst?, onClick: () -> Unit) {
+fun DayRow(scan: ScanState, e: DayEntry, d: Dienst?, onZoom: (DayEntry?) -> Unit, onClick: () -> Unit) {
     val ym = YearMonth.of(scan.year, scan.month)
     val valid = e.cell.day <= ym.lengthOfMonth()
     val date = if (valid) LocalDate.of(scan.year, scan.month, e.cell.day) else null
@@ -466,7 +473,7 @@ fun DayRow(scan: ScanState, e: DayEntry, d: Dienst?, onClick: () -> Unit) {
         Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(Modifier.width(6.dp).height(52.dp).background(statusColor))
+        Box(Modifier.width(6.dp).height(76.dp).background(statusColor))
         Spacer(Modifier.width(8.dp))
         Column(Modifier.width(52.dp)) {
             Text(date?.let { weekdays[it.dayOfWeek.value - 1] } ?: "–", fontWeight = FontWeight.Bold)
@@ -475,7 +482,19 @@ fun DayRow(scan: ScanState, e: DayEntry, d: Dienst?, onClick: () -> Unit) {
         Image(
             bitmap = e.cell.icon.asImageBitmap(),
             contentDescription = null,
-            modifier = Modifier.height(52.dp).widthIn(max = 72.dp),
+            modifier = Modifier
+                .height(76.dp)
+                .widthIn(max = 104.dp)
+                .pointerInput(e) {
+                    detectTapGestures(
+                        onPress = {
+                            tryAwaitRelease()
+                            onZoom(null)
+                        },
+                        onLongPress = { onZoom(e) },
+                        onTap = { onClick() }
+                    )
+                },
             contentScale = ContentScale.Fit
         )
         Spacer(Modifier.width(10.dp))
@@ -529,14 +548,14 @@ fun DayDialog(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Image(entry.cell.icon.asImageBitmap(), null, Modifier.height(80.dp), contentScale = ContentScale.Fit)
+                    Image(entry.cell.icon.asImageBitmap(), null, Modifier.height(140.dp), contentScale = ContentScale.Fit)
                     Spacer(Modifier.width(12.dp))
                     Image(entry.cell.note.asImageBitmap(), null, Modifier.height(52.dp), contentScale = ContentScale.Fit)
                 }
                 entry.cell.timeImg?.let { ti ->
                     Spacer(Modifier.height(6.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Image(ti.asImageBitmap(), null, Modifier.height(56.dp), contentScale = ContentScale.Fit)
+                        Image(ti.asImageBitmap(), null, Modifier.height(90.dp), contentScale = ContentScale.Fit)
                         Spacer(Modifier.width(8.dp))
                         Text(
                             "Gelesen: " + entry.cell.iconText.ifBlank { "–" },
@@ -925,5 +944,32 @@ fun shareDiagnostic(ctx: Context, scan: ScanState) {
         ctx.startActivity(android.content.Intent.createChooser(send, "Diagnosebild teilen"))
     } catch (e: Exception) {
         android.widget.Toast.makeText(ctx, "Diagnosebild konnte nicht erstellt werden: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+    }
+}
+
+
+/** Grosse Ansicht eines Kaestchens, solange der Finger auf dem Bild liegt. */
+@Composable
+fun ZoomOverlay(e: DayEntry) {
+    Box(
+        Modifier.fillMaxSize().background(Color(0xAA000000)),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            Modifier.fillMaxWidth(0.9f).background(Color.White).padding(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("Tag ${e.cell.day}", fontWeight = FontWeight.Bold, color = Color.Black)
+            Spacer(Modifier.height(8.dp))
+            Image(
+                e.cell.icon.asImageBitmap(), null,
+                Modifier.fillMaxWidth().aspectRatio(e.cell.icon.width.toFloat() / e.cell.icon.height.coerceAtLeast(1)),
+                contentScale = ContentScale.Fit
+            )
+            e.cell.timeImg?.let { ti ->
+                Spacer(Modifier.height(8.dp))
+                Image(ti.asImageBitmap(), null, Modifier.fillMaxWidth(0.6f).height(120.dp), contentScale = ContentScale.Fit)
+            }
+        }
     }
 }
