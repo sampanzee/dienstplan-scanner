@@ -20,6 +20,8 @@ data class Dienst(
     val enabled: Boolean = true,
     /** Gelernte Merkmale (Farbverteilung) der Symbole dieses Dienstes. */
     val samples: List<FloatArray> = emptyList(),
+    /** Gelernte Muster der Uhrzeiten im Symbol. */
+    val timeSamples: List<FloatArray> = emptyList(),
     /** Kleines Vorschaubild des Symbols (PNG, Base64). */
     val thumb: String? = null
 ) {
@@ -29,6 +31,7 @@ data class Dienst(
 object Store {
     private lateinit var prefs: SharedPreferences
     private const val MAX_SAMPLES = 12
+    private const val MAX_TIME_SAMPLES = 8
 
     fun init(context: Context) {
         prefs = context.getSharedPreferences("daten", Context.MODE_PRIVATE)
@@ -69,6 +72,11 @@ object Store {
                     val f = sArr.getJSONArray(j)
                     FloatArray(f.length()) { k -> f.getDouble(k).toFloat() }
                 }
+                val tArr = o.optJSONArray("timeSamples") ?: JSONArray()
+                val timeSamples = (0 until tArr.length()).map { j ->
+                    val f = tArr.getJSONArray(j)
+                    FloatArray(f.length()) { k -> f.getDouble(k).toFloat() }
+                }
                 Dienst(
                     id = o.getString("id"),
                     name = o.getString("name"),
@@ -77,6 +85,7 @@ object Store {
                     end = o.optString("end", "16:00"),
                     enabled = o.optBoolean("enabled", true),
                     samples = samples,
+                    timeSamples = timeSamples,
                     thumb = if (o.has("thumb")) o.getString("thumb") else null
                 )
             }
@@ -102,15 +111,23 @@ object Store {
                 sArr.put(f)
             }
             o.put("samples", sArr)
+            val tArr = JSONArray()
+            for (t in d.timeSamples) {
+                val f = JSONArray()
+                for (v in t) f.put(Math.round(v * 100.0) / 100.0)
+                tArr.put(f)
+            }
+            o.put("timeSamples", tArr)
             if (d.thumb != null) o.put("thumb", d.thumb)
             arr.put(o)
         }
         prefs.edit().putString("dienste", arr.toString()).apply()
     }
 
-    fun addSample(d: Dienst, features: FloatArray, icon: Bitmap): Dienst {
+    fun addSample(d: Dienst, features: FloatArray, timeVec: FloatArray, icon: Bitmap): Dienst {
         val list = (d.samples + listOf(features)).takeLast(MAX_SAMPLES)
-        return d.copy(samples = list, thumb = encodeThumb(icon))
+        val times = if (d.allDay) d.timeSamples else (d.timeSamples + listOf(timeVec)).takeLast(MAX_TIME_SAMPLES)
+        return d.copy(samples = list, timeSamples = times, thumb = encodeThumb(icon))
     }
 
     /** Termin-IDs, die diese App angelegt hat (Datum -> Termin-ID). */

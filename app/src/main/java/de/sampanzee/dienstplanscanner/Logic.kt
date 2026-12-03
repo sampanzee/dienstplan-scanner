@@ -11,6 +11,9 @@ import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.util.TimeZone
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
 
 enum class Status { SURE, UNSURE, UNKNOWN, MANUAL }
 
@@ -22,10 +25,13 @@ data class DayEntry(
     val similarity: Int,   // 0..100
     val extra: String,     // z. B. "ST58"
     val wish: Boolean,     // Wunschdienst
-    val skip: Boolean = false
+    val skip: Boolean = false,
+    val reason: String = ""
 )
 
 object Classifier {
+
+    data class Result(val dienst: Dienst?, val status: Status, val similarity: Int, val reason: String)
 
     fun dist(a: FloatArray, b: FloatArray): Float {
         var s = 0f
@@ -33,75 +39,163 @@ object Classifier {
         return s / 8f
     }
 
-    private fun tok(t: String): Pair<String, String> {
-        val p = t.split(":")
-        val h = p[0].toInt()
-        val m = p.getOrElse(1) { "00" }
-        return Pair("$h$m", "$h")
-    }
-
-    /** Passen die gelesenen Ziffern zu den Zeiten des Dienstes? */
-    fun digitScore(d: Dienst, digits: String): Int {
-        if (d.allDay || digits.isEmpty()) return 0
-        var s = 0
-        try {
-            val (sFull, sHour) = tok(d.start)
-            val (eFull, eHour) = tok(d.end)
-            if (digits.contains(sFull)) s += 2 else if (sHour.length == 2 && digits.contains(sHour)) s += 1
-            if (digits.contains(eFull)) s += 2 else if (eHour.length == 2 && digits.contains(eHour)) s += 1
-        } catch (e: Exception) {
-            return 0
+    private fun lev(a: String, b: String): Int {
+        val d = Array(a.length + 1) { IntArray(b.length + 1) }
+        for (i in 0..a.length) d[i][0] = i
+        for (j in 0..b.length) d[0][j] = j
+        for (i in 1..a.length) for (j in 1..b.length) {
+            val c = if (a[i - 1] == b[j - 1]) 0 else 1
+            d[i][j] = min(min(d[i - 1][j] + 1, d[i][j - 1] + 1), d[i - 1][j - 1] + c)
         }
-        return s
+        return d[a.length][b.length]
     }
 
-    fun classify(cell: CellResult, dienste: List<Dienst>): Triple<Dienst?, Status, Int> {
+    private fun tok(t: String): String {
+        val p = t.split(":")
+        return "${p[0].toInt()}${p.getOrElse(1) { "00" }}"
+    }
+
+    /** Ziffern, die im Symbol stehen muessten, z. B. 08:00-14:30 -> "8001430". */
+    fun expectedDigits(d: Dienst): String? {
+        if (d.allDay) return null
+        return try {
+            tok(d.start) + tok(d.end)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** 0 = gelesene Ziffern passen genau zu den Zeiten des Dienstes; null = nichts Brauchbares gelesen. */
+    fun digitDistance(d: Dienst, digits: String): Int? {
+        val e = expectedDigits(d) ?: return null
+        if (digits.length < 4) return null
+        return lev(digits, e)
+    }
+
+    /** Aehnlichkeit zweier Uhrzeit-Muster (-1..1), kleine Verschiebungen erlaubt. */
+    fun ncc(a: FloatArray, b: FloatArray): Float {
+        val w = Scanner.TIME_W
+        val h = Scanner.TIME_H
+        if (a.size != w * h || b.size != w * h) return -1f
+        var best = -1f
+        for (dy in -2..2) for (dx in -2..2) {
+            val ya = max(0, dy)
+            val yb = h + min(0, dy)
+            val xa = max(0, dx)
+            val xb = w + min(0, dx)
+            var sa = 0f
+            var sb = 0f
+            var n = 0
+            for (y in ya until yb) for (x in xa until xb) {
+                sa += a[y * w + x]; sb += b[(y - dy) * w + (x - dx)]; n++
+            }
+            if (n == 0) continue
+            val ma = sa / n
+            val mb = sb / n
+            var num = 0f
+            var da = 0f
+            var db = 0f
+            for (y in ya until yb) for (x in xa until xb) {
+                val va = a[y * w + x] - ma
+                val vb = b[(y - dy) * w + (x - dx)] - mb
+                num += va * vb; da += va * va; db += vb * vb
+            }
+            val v = num / sqrt(da * db + 1e-6f)
+            if (v > best) best = v
+        }
+        return best
+    }
+
+    private fun timeSim(d: Dienst, vec: FloatArray): Float? =
+        if (d.timeSamples.isEmpty()) null else d.timeSamples.maxOf { ncc(it, vec) }
+
+    fun classify(cell: CellResult, dienste: List<Dienst>): Result {
         val scored = dienste.filter { it.samples.isNotEmpty() }
             .map { d -> Pair(d, d.samples.minOf { dist(it, cell.features) }) }
             .sortedBy { it.second }
-        if (scored.isEmpty()) return Triple(null, Status.UNKNOWN, 0)
-        val best = scored[0]
-        val sim = ((1f - best.second) * 100f).toInt().coerceIn(0, 100)
-        if (best.second > 0.45f) return Triple(null, Status.UNKNOWN, sim)
-        val near = scored.filter { it.second <= best.second + 0.08f }
-        var chosen = best
-        var ambiguous = false
-        if (near.size > 1) {
-            val withScore = near.map { Pair(it, digitScore(it.first, cell.digits)) }
-            val maxS = withScore.maxOf { it.second }
-            val top = withScore.filter { it.second == maxS }
-            if (maxS > 0 && top.size == 1) {
-                chosen = top[0].first
-            } else {
-                ambiguous = true
-                chosen = top.minByOrNull { it.first.second }!!.first
+        val best = scored.firstOrNull()
+        val sim = best?.let { ((1f - it.second) * 100f).toInt().coerceIn(0, 100) } ?: 0
+        val digits = cell.digits
+
+        // Symbol noch unbekannt: nur ueber die gelesene Uhrzeit
+        if (best == null || best.second > 0.45f) {
+            val dd = dienste.mapNotNull { d -> digitDistance(d, digits)?.let { Pair(d, it) } }
+            if (dd.isNotEmpty()) {
+                val minD = dd.minOf { it.second }
+                val top = dd.filter { it.second == minD }
+                if (minD == 0 && top.size == 1) return Result(top[0].first, Status.UNSURE, sim, "nur nach Uhrzeit")
+            }
+            return Result(null, Status.UNKNOWN, sim, "")
+        }
+
+        // Ganztaegig (Urlaub, frei …): Farbe entscheidet
+        if (best.first.allDay) {
+            return Result(best.first, if (best.second < 0.25f) Status.SURE else Status.UNSURE, sim, "")
+        }
+
+        // Dienst mit Uhrzeit: in Frage kommen farblich aehnliche Dienste
+        // und alle Dienste mit Uhrzeit, die noch kein Bild gelernt haben
+        val family = (scored.filter { !it.first.allDay && it.second <= best.second + 0.08f }.map { it.first } +
+            dienste.filter { !it.allDay && it.samples.isEmpty() }).distinctBy { it.id }
+        if (family.size == 1) {
+            return Result(best.first, if (best.second < 0.25f) Status.SURE else Status.UNSURE, sim, "")
+        }
+
+        // 1. Gelesene Uhrzeit
+        val dd = family.mapNotNull { d -> digitDistance(d, digits)?.let { Pair(d, it) } }
+        if (dd.isNotEmpty()) {
+            val minD = dd.minOf { it.second }
+            val top = dd.filter { it.second == minD }
+            if (minD <= 1 && top.size == 1) {
+                val st = if (minD == 0 && best.second < 0.3f) Status.SURE else Status.UNSURE
+                return Result(top[0].first, st, sim, "")
             }
         }
-        val status = if (!ambiguous && chosen.second < 0.25f) Status.SURE else Status.UNSURE
-        return Triple(chosen.first, status, sim)
+
+        // 2. Gelerntes Uhrzeit-Muster (nur wenn alle Varianten schon gelernt sind)
+        val ts = family.map { d -> Pair(d, timeSim(d, cell.timeVec)) }
+        if (ts.all { it.second != null }) {
+            val sorted = ts.sortedByDescending { it.second!! }
+            val b0 = sorted[0]
+            val margin = if (sorted.size > 1) b0.second!! - sorted[1].second!! else 1f
+            if (b0.second!! >= 0.6f && margin >= 0.08f) {
+                val st = if (b0.second!! >= 0.75f && margin >= 0.15f && best.second < 0.25f) Status.SURE else Status.UNSURE
+                return Result(b0.first, st, sim, "")
+            }
+        }
+
+        // 3. Nur nach Farbe – Uhrzeit unklar
+        return Result(best.first, Status.UNSURE, sim, "Uhrzeit nicht sicher lesbar")
     }
 
     fun buildEntries(cells: List<CellResult>, dienste: List<Dienst>): List<DayEntry> = cells.map { c ->
-        val (d, st, sim) = classify(c, dienste)
+        val r = classify(c, dienste)
         val up = c.noteText.uppercase()
         val station = Regex("S[T7]\\s*(\\d{2,3})").find(up)?.let { "ST" + it.groupValues[1] } ?: ""
         val wish = Regex("\\bW\\s?U\\b").containsMatchIn(up)
-        DayEntry(c, d?.id, st, sim, station, wish)
+        DayEntry(c, r.dienst?.id, r.status, r.similarity, station, wish, reason = r.reason)
     }
 
-    /** Nach manueller Zuordnung: sehr aehnliche, noch offene Tage gleich mit zuordnen. */
-    fun propagate(entries: List<DayEntry>, index: Int, dienst: Dienst): Pair<List<DayEntry>, Int> {
-        val src = entries[index]
-        val srcScore = digitScore(dienst, src.cell.digits)
-        var count = 0
-        val out = entries.mapIndexed { i, e ->
-            if (i == index || e.status == Status.SURE || e.status == Status.MANUAL) return@mapIndexed e
-            if (dist(e.cell.features, src.cell.features) > 0.2f) return@mapIndexed e
-            if (digitScore(dienst, e.cell.digits) < srcScore) return@mapIndexed e
-            count++
-            e.copy(dienstId = dienst.id, status = Status.UNSURE, skip = false)
+    /** Dienste plus das, was der Nutzer in dieser Kontrollansicht schon zugeordnet hat. */
+    fun withManual(dienste: List<Dienst>, entries: List<DayEntry>): List<Dienst> = dienste.map { d ->
+        val ms = entries.filter { it.status == Status.MANUAL && !it.skip && it.dienstId == d.id }
+        if (ms.isEmpty()) d else d.copy(
+            samples = d.samples + ms.map { it.cell.features },
+            timeSamples = if (d.allDay) d.timeSamples else d.timeSamples + ms.map { it.cell.timeVec }
+        )
+    }
+
+    /** Alle nicht von Hand festgelegten Tage neu bewerten. Liefert die Liste und die Zahl geaenderter Tage. */
+    fun reclassify(entries: List<DayEntry>, dienste: List<Dienst>): Pair<List<DayEntry>, Int> {
+        val work = withManual(dienste, entries)
+        var changed = 0
+        val out = entries.map { e ->
+            if (e.status == Status.MANUAL || e.skip) return@map e
+            val r = classify(e.cell, work)
+            if (r.dienst?.id != e.dienstId) changed++
+            e.copy(dienstId = r.dienst?.id, status = r.status, similarity = r.similarity, reason = r.reason)
         }
-        return Pair(out, count)
+        return Pair(out, changed)
     }
 }
 

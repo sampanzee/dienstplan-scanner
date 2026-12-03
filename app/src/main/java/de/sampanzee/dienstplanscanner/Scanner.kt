@@ -24,6 +24,7 @@ import kotlin.math.atan
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /** Ergebnis fuer einen Tag. Enthaelt nur Daten aus der eigenen Zeile. */
 class CellResult(
@@ -31,8 +32,13 @@ class CellResult(
     val icon: Bitmap,
     val note: Bitmap,
     val features: FloatArray,
+    /** Text, der im aufbereiteten Uhrzeit-Bereich gelesen wurde. */
     val iconText: String,
-    val noteText: String
+    val noteText: String,
+    /** Aufbereitetes Bild der Uhrzeiten (schwarz auf weiss). */
+    val timeImg: Bitmap?,
+    /** Verkleinertes Muster der Uhrzeiten (24 x 20) zum Wiedererkennen. */
+    val timeVec: FloatArray
 ) {
     /** Ziffern im Symbol, z. B. "8001400" fuer F 8:00 - 14:00. */
     val digits: String = iconText
@@ -132,7 +138,7 @@ object Scanner {
         cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth <= 0) throw ScanException("Das Bild konnte nicht geöffnet werden.")
         var sample = 1
-        while (max(bounds.outWidth, bounds.outHeight) / sample > 4600) sample *= 2
+        while (max(bounds.outWidth, bounds.outHeight) / sample > 6200) sample *= 2
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -157,8 +163,8 @@ object Scanner {
             bmp.recycle(); bmp = r
         }
         val longSide = max(bmp.width, bmp.height)
-        if (longSide > 3600) {
-            val f = 3600f / longSide
+        if (longSide > 5000) {
+            val f = 5000f / longSide
             val s = Bitmap.createScaledBitmap(bmp, (bmp.width * f).roundToInt(), (bmp.height * f).roundToInt(), true)
             if (s !== bmp) bmp.recycle()
             bmp = s
@@ -477,11 +483,9 @@ object Scanner {
         // Merkmale und Ausschnitte je Tag
         val hsv = FloatArray(3)
         val cells = mutableListOf<CellResult>()
-        val iconTexts = Array(n) { StringBuilder() }
         val noteTexts = Array(n) { StringBuilder() }
 
-        // Texterkennung nur auf dem Streifen dieser Zeile
-        readStripText(bmp, rx0 + left - 0.2f * w, ry0 + yc - 0.55f * h, rx0 + right + 0.2f * w, ry0 + yc + 0.55f * h, 160f / h, rx0, bounds, iconTexts, true)
+        // Zusaetze (WU, ST58) unter den Symbolen lesen
         readStripText(bmp, rx0 + left - 0.3f * w, ry0 + yc + 0.5f * h, rx0 + right + 0.3f * w, ry0 + yc + 1.35f * h, 120f / h, rx0, bounds, noteTexts, false)
 
         for (i in 0 until n) {
@@ -508,9 +512,138 @@ object Scanner {
 
             val icon = crop(bmp, rx0 + x0 - 2f, ry0 + yc - h / 2 - 2f, rx0 + x1 + 2f, ry0 + yc + h / 2 + 2f, 120)
             val note = crop(bmp, rx0 + x0 - 0.25f * cw, ry0 + yc + h / 2, rx0 + x1 + 0.25f * cw, ry0 + yc + 1.35f * h, 80)
-            cells += CellResult(i + 1, icon, note, feats, iconTexts[i].toString(), noteTexts[i].toString().trim())
+            val time = readTime(bmp, rx0 + x0 - 1f, ry0 + yc - h / 2 - 1f, rx0 + x1 + 1f, ry0 + yc + h / 2 + 1f)
+            cells += CellResult(
+                i + 1, icon, note, feats,
+                time?.text ?: "", noteTexts[i].toString().trim(),
+                time?.img, time?.vec ?: FloatArray(TIME_W * TIME_H)
+            )
         }
         return cells
+    }
+
+
+    const val TIME_W = 20
+    const val TIME_H = 24
+
+    private class TimeRead(val img: Bitmap, val vec: FloatArray, val text: String)
+
+    /**
+     * Schneidet den Uhrzeit-Bereich (rechts neben dem Buchstaben) aus, macht daraus
+     * dunkle Schrift auf weissem Grund, vergroessert ihn und liest ihn einzeln.
+     */
+    private suspend fun readTime(bmp: Bitmap, l: Float, t: Float, r: Float, b: Float): TimeRead? {
+        val x0 = l.toInt().coerceIn(0, bmp.width - 1)
+        val y0 = t.toInt().coerceIn(0, bmp.height - 1)
+        val x1 = r.toInt().coerceIn(x0 + 1, bmp.width)
+        val y1 = b.toInt().coerceIn(y0 + 1, bmp.height)
+        val w = x1 - x0
+        val h = y1 - y0
+        if (w < 8 || h < 8) return null
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, x0, y0, w, h)
+
+        // Hintergrundfarbe des Symbols = Median im oberen Bereich
+        val rs = mutableListOf<Int>()
+        val gs = mutableListOf<Int>()
+        val bs = mutableListOf<Int>()
+        for (y in (h * 0.1f).toInt() until (h * 0.6f).toInt()) for (x in (w * 0.1f).toInt() until (w * 0.9f).toInt()) {
+            val c = px[y * w + x]
+            rs += Color.red(c); gs += Color.green(c); bs += Color.blue(c)
+        }
+        if (rs.isEmpty()) return null
+        rs.sort(); gs.sort(); bs.sort()
+        val br = rs[rs.size / 2].toFloat()
+        val bgc = gs[gs.size / 2].toFloat()
+        val bb = bs[bs.size / 2].toFloat()
+        val d = FloatArray(px.size)
+        for (i in px.indices) {
+            val c = px[i]
+            val dr = Color.red(c) - br
+            val dg = Color.green(c) - bgc
+            val db = Color.blue(c) - bb
+            d[i] = sqrt(dr * dr + dg * dg + db * db)
+        }
+
+        // Farbiges Quadrat (ohne gelben Wunsch-Balken und Nachbarn) eingrenzen
+        var r0 = -1
+        var r1 = -1
+        for (y in 0 until h) {
+            var near = 0
+            for (x in 0 until w) if (d[y * w + x] < 60f) near++
+            if (near > 0.3f * w) {
+                if (r0 < 0) r0 = y
+                r1 = y + 1
+            }
+        }
+        if (r0 < 0) {
+            r0 = 0; r1 = h
+        }
+        var c0 = -1
+        var c1 = -1
+        for (x in 0 until w) {
+            var near = 0
+            for (y in r0 until r1) if (d[y * w + x] < 60f) near++
+            if (near > 0.3f * (r1 - r0)) {
+                if (c0 < 0) c0 = x
+                c1 = x + 1
+            }
+        }
+        if (c0 < 0) {
+            c0 = 0; c1 = w
+        }
+        val cs = c0 + ((c1 - c0) * 0.42f).toInt()
+        val sw = c1 - cs
+        val sh = r1 - r0
+        if (sw < 4 || sh < 4) return null
+
+        val vals = mutableListOf<Float>()
+        for (y in r0 until r1) for (x in cs until c1) vals += d[y * w + x]
+        vals.sort()
+        val p95 = max(30f, vals[(vals.size * 0.95f).toInt().coerceAtMost(vals.size - 1)])
+        val m = FloatArray(sw * sh)
+        val small = IntArray(sw * sh)
+        for (y in 0 until sh) for (x in 0 until sw) {
+            val v = ((d[(y + r0) * w + x + cs] - 0.25f * p95) / (0.6f * p95)).coerceIn(0f, 1f)
+            m[y * sw + x] = v
+            val g = (255 - v * 255).toInt()
+            small[y * sw + x] = Color.rgb(g, g, g)
+        }
+
+        // Muster fuer das Wiedererkennen
+        val vec = FloatArray(TIME_W * TIME_H)
+        for (ty in 0 until TIME_H) for (tx in 0 until TIME_W) {
+            val ya = ty * sh / TIME_H
+            val yb = max(ya + 1, (ty + 1) * sh / TIME_H)
+            val xa = tx * sw / TIME_W
+            val xb = max(xa + 1, (tx + 1) * sw / TIME_W)
+            var s = 0f
+            var c = 0
+            for (y in ya until min(yb, sh)) for (x in xa until min(xb, sw)) {
+                s += m[y * sw + x]; c++
+            }
+            vec[ty * TIME_W + tx] = if (c > 0) s / c else 0f
+        }
+
+        // Vergroessern und mit weissem Rand versehen
+        val smallBmp = Bitmap.createBitmap(small, sw, sh, Bitmap.Config.ARGB_8888)
+        val targetH = 160
+        val scaledW = max(1, sw * targetH / sh)
+        val scaled = Bitmap.createScaledBitmap(smallBmp, scaledW, targetH, true)
+        if (scaled !== smallBmp) smallBmp.recycle()
+        val pad = 28
+        val out = Bitmap.createBitmap(scaledW + 2 * pad, targetH + 2 * pad, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(scaled, pad.toFloat(), pad.toFloat(), null)
+        scaled.recycle()
+
+        val text = try {
+            ocr(out).text.replace('\n', ' ').trim()
+        } catch (e: Exception) {
+            ""
+        }
+        return TimeRead(out, vec, text)
     }
 
     private fun whiteBalance(px: IntArray): FloatArray {

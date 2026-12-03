@@ -337,7 +337,7 @@ fun ReviewScreen(
                     ids.remove(key)
                     val d = byId[e.dienstId ?: ""] ?: continue
                     if (e.skip) continue
-                    learned = learned.map { if (it.id == d.id) Store.addSample(it, e.cell.features, e.cell.icon) else it }
+                    learned = learned.map { if (it.id == d.id) Store.addSample(it, e.cell.features, e.cell.timeVec, e.cell.icon) else it }
                     if (!d.enabled) continue
                     val title = if (e.extra.isNotBlank()) "${d.name} ${e.extra}" else d.name
                     val desc = buildString {
@@ -389,6 +389,7 @@ fun ReviewScreen(
                 style = MaterialTheme.typography.bodyMedium
             )
             message?.let { Text(it, color = red) }
+            TextButton(onClick = { shareDiagnostic(ctx, scan) }) { Text("Diagnosebild teilen (für Fehlersuche)") }
         }
         LazyColumn(Modifier.weight(1f)) {
             itemsIndexed(scan.entries) { i, e ->
@@ -421,13 +422,8 @@ fun ReviewScreen(
             onSave = { updated, chosen ->
                 val list = scan.entries.toMutableList()
                 list[idx] = updated
-                var result: List<DayEntry> = list
-                var info = ""
-                if (!updated.skip && chosen != null) {
-                    val (p, c) = Classifier.propagate(result, idx, chosen)
-                    result = p
-                    if (c > 0) info = "„${chosen.name}“ auch für $c ähnliche Tage übernommen (gelb) – bitte kurz prüfen."
-                }
+                val (result, c) = Classifier.reclassify(list, dienste)
+                val info = if (c > 0) "$c weitere Tage wurden neu zugeordnet – gelbe bitte kurz prüfen." else ""
                 setScan(scan.copy(entries = result, info = info))
                 editIndex = -1
             }
@@ -494,6 +490,14 @@ fun DayRow(scan: ScanState, e: DayEntry, d: Dienst?, onClick: () -> Unit) {
                     if (e.wish) parts += "Wunschdienst"
                     if (!d.enabled) parts += "nicht im Kalender"
                     Text(parts.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+                    if (!d.allDay) {
+                        val read = e.cell.digits
+                        Text(
+                            (if (read.isNotEmpty()) "gelesen: $read" else "Uhrzeit nicht gelesen") +
+                                (if (e.reason.isNotBlank()) " · ${e.reason}" else ""),
+                            style = MaterialTheme.typography.labelSmall, color = Color.Gray
+                        )
+                    }
                 }
             }
         }
@@ -528,6 +532,17 @@ fun DayDialog(
                     Image(entry.cell.icon.asImageBitmap(), null, Modifier.height(80.dp), contentScale = ContentScale.Fit)
                     Spacer(Modifier.width(12.dp))
                     Image(entry.cell.note.asImageBitmap(), null, Modifier.height(52.dp), contentScale = ContentScale.Fit)
+                }
+                entry.cell.timeImg?.let { ti ->
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Image(ti.asImageBitmap(), null, Modifier.height(56.dp), contentScale = ContentScale.Fit)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Gelesen: " + entry.cell.iconText.ifBlank { "–" },
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 Text("Welcher Dienst ist das?", fontWeight = FontWeight.Bold)
@@ -864,5 +879,51 @@ fun SettingsScreen(dienste: List<Dienst>, setDienste: (List<Dienst>) -> Unit) {
             },
             dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("Abbrechen") } }
         )
+    }
+}
+
+
+/** Erstellt ein Bild aller erkannten Kaestchen (nur eigene Zeile) und oeffnet „Teilen“. */
+fun shareDiagnostic(ctx: Context, scan: ScanState) {
+    try {
+        val cols = 4
+        val tileW = 300
+        val tileH = 150
+        val rows = (scan.entries.size + cols - 1) / cols
+        val out = android.graphics.Bitmap.createBitmap(cols * tileW, rows * tileH, android.graphics.Bitmap.Config.ARGB_8888)
+        val c = android.graphics.Canvas(out)
+        c.drawColor(android.graphics.Color.WHITE)
+        val paint = android.graphics.Paint().apply {
+            color = android.graphics.Color.BLACK
+            textSize = 18f
+            isAntiAlias = true
+        }
+        val filter = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+        scan.entries.forEachIndexed { i, e ->
+            val x = (i % cols) * tileW
+            val y = (i / cols) * tileH
+            val ih = 100
+            val iw = e.cell.icon.width * ih / e.cell.icon.height.coerceAtLeast(1)
+            c.drawBitmap(e.cell.icon, null, android.graphics.Rect(x + 4, y + 4, x + 4 + iw, y + 4 + ih), filter)
+            e.cell.timeImg?.let { ti ->
+                val tw = (ti.width * ih / ti.height.coerceAtLeast(1)).coerceAtMost(tileW - iw - 16)
+                c.drawBitmap(ti, null, android.graphics.Rect(x + iw + 10, y + 4, x + iw + 10 + tw, y + 4 + ih), filter)
+            }
+            val label = String.format(Locale.GERMAN, "%02d: %s", e.cell.day, e.cell.iconText.take(22))
+            c.drawText(label, (x + 4).toFloat(), (y + ih + 28).toFloat(), paint)
+        }
+        val dir = File(ctx.cacheDir, "diag").apply { mkdirs() }
+        val f = File(dir, "diagnose.png")
+        java.io.FileOutputStream(f).use { out.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        out.recycle()
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
+        val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = "image/png"
+            putExtra(android.content.Intent.EXTRA_STREAM, uri)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        ctx.startActivity(android.content.Intent.createChooser(send, "Diagnosebild teilen"))
+    } catch (e: Exception) {
+        android.widget.Toast.makeText(ctx, "Diagnosebild konnte nicht erstellt werden: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
     }
 }
