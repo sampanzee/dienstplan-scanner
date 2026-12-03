@@ -37,6 +37,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Settings
@@ -48,6 +49,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -321,6 +323,13 @@ fun ReviewScreen(
     var message by remember { mutableStateOf<String?>(null) }
     var zoom by remember { mutableStateOf<DayEntry?>(null) }
     val byId = dienste.associateBy { it.id }
+    val applyUpdate: (Int, DayEntry) -> Unit = { idx, updated ->
+        val list = scan.entries.toMutableList()
+        list[idx] = updated
+        val (result, c) = Classifier.reclassify(list, dienste)
+        val info = if (c > 0) "$c weitere Tage wurden neu zugeordnet – gelbe bitte kurz prüfen." else ""
+        setScan(scan.copy(entries = result, info = info))
+    }
     val ym = YearMonth.of(scan.year, scan.month)
 
     val unknown = scan.entries.count { !it.skip && (it.dienstId == null || byId[it.dienstId] == null) }
@@ -398,7 +407,11 @@ fun ReviewScreen(
         }
         LazyColumn(Modifier.weight(1f)) {
             itemsIndexed(scan.entries) { i, e ->
-                DayRow(scan, e, byId[e.dienstId ?: ""], onZoom = { zoom = it }) { editIndex = i }
+                DayRow(
+                    scan, e, byId[e.dienstId ?: ""],
+                    onZoom = { zoom = it },
+                    onConfirm = { applyUpdate(i, e.copy(status = Status.MANUAL)) }
+                ) { editIndex = i }
                 HorizontalDivider()
             }
         }
@@ -426,12 +439,8 @@ fun ReviewScreen(
             dienste = dienste,
             onDismiss = { editIndex = -1 },
             onNewDienst = { d -> setDienste(dienste + d) },
-            onSave = { updated, chosen ->
-                val list = scan.entries.toMutableList()
-                list[idx] = updated
-                val (result, c) = Classifier.reclassify(list, dienste)
-                val info = if (c > 0) "$c weitere Tage wurden neu zugeordnet – gelbe bitte kurz prüfen." else ""
-                setScan(scan.copy(entries = result, info = info))
+            onSave = { updated, _ ->
+                applyUpdate(idx, updated)
                 editIndex = -1
             }
         )
@@ -459,7 +468,14 @@ fun ReviewScreen(
 }
 
 @Composable
-fun DayRow(scan: ScanState, e: DayEntry, d: Dienst?, onZoom: (DayEntry?) -> Unit, onClick: () -> Unit) {
+fun DayRow(
+    scan: ScanState,
+    e: DayEntry,
+    d: Dienst?,
+    onZoom: (DayEntry?) -> Unit,
+    onConfirm: () -> Unit,
+    onClick: () -> Unit
+) {
     val ym = YearMonth.of(scan.year, scan.month)
     val valid = e.cell.day <= ym.lengthOfMonth()
     val date = if (valid) LocalDate.of(scan.year, scan.month, e.cell.day) else null
@@ -520,7 +536,12 @@ fun DayRow(scan: ScanState, e: DayEntry, d: Dienst?, onZoom: (DayEntry?) -> Unit
                 }
             }
         }
-        if (!e.skip && e.status != Status.MANUAL && e.similarity > 0) {
+        if (!e.skip && d != null && e.status == Status.UNSURE) {
+            // Gelb, aber richtig: mit einem Tipp bestaetigen
+            IconButton(onClick = onConfirm) {
+                Icon(Icons.Filled.Check, contentDescription = "Bestätigen", tint = green, modifier = Modifier.size(32.dp))
+            }
+        } else if (!e.skip && e.status != Status.MANUAL && e.similarity > 0) {
             Text("${e.similarity} %", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
         }
     }
@@ -541,6 +562,18 @@ fun DayDialog(
     var wish by remember { mutableStateOf(entry.wish) }
     var showNew by remember { mutableStateOf(false) }
     val chosen = dienste.firstOrNull { it.id == selected }
+    val saveWith: (String?, Boolean) -> Unit = { id, sk ->
+        onSave(
+            entry.copy(
+                dienstId = if (sk) entry.dienstId else id,
+                skip = sk,
+                extra = extra.trim(),
+                wish = wish,
+                status = Status.MANUAL
+            ),
+            if (sk) null else dienste.firstOrNull { it.id == id }
+        )
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -564,24 +597,6 @@ fun DayDialog(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                Text("Welcher Dienst ist das?", fontWeight = FontWeight.Bold)
-                dienste.forEach { d ->
-                    Row(
-                        Modifier.fillMaxWidth().clickable { selected = d.id; skip = false },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(selected = !skip && selected == d.id, onClick = { selected = d.id; skip = false })
-                        Column {
-                            Text(d.name)
-                            Text(d.timeText(), style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                }
-                Row(Modifier.fillMaxWidth().clickable { skip = true }, verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(selected = skip, onClick = { skip = true })
-                    Text("Nicht eintragen")
-                }
-                TextButton(onClick = { showNew = true }) { Text("+ Neuen Dienst anlegen") }
                 OutlinedTextField(
                     value = extra, onValueChange = { extra = it },
                     label = { Text("Zusatz im Titel (z. B. ST58)") }, singleLine = true,
@@ -591,6 +606,25 @@ fun DayDialog(
                     Checkbox(checked = wish, onCheckedChange = { wish = it })
                     Text("Wunschdienst (als Notiz im Termin)")
                 }
+                Spacer(Modifier.height(8.dp))
+                Text("Welcher Dienst ist das? (Antippen übernimmt sofort)", fontWeight = FontWeight.Bold)
+                dienste.forEach { d ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable { saveWith(d.id, false) },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(selected = !skip && selected == d.id, onClick = { saveWith(d.id, false) })
+                        Column {
+                            Text(d.name)
+                            Text(d.timeText(), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth().clickable { saveWith(null, true) }, verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = skip, onClick = { saveWith(null, true) })
+                    Text("Nicht eintragen")
+                }
+                TextButton(onClick = { showNew = true }) { Text("+ Neuen Dienst anlegen") }
             }
         },
         confirmButton = {
@@ -618,9 +652,11 @@ fun DayDialog(
             onDismiss = { showNew = false },
             onSave = { d ->
                 onNewDienst(d)
-                selected = d.id
-                skip = false
                 showNew = false
+                onSave(
+                    entry.copy(dienstId = d.id, skip = false, extra = extra.trim(), wish = wish, status = Status.MANUAL),
+                    d
+                )
             },
             onDelete = null
         )
