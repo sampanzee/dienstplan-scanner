@@ -239,12 +239,15 @@ object CalendarHelper {
         }
     }
 
-    fun insert(context: Context, calId: Long, date: LocalDate, d: Dienst, title: String, description: String): Long? {
+    fun insert(
+        context: Context, calId: Long, date: LocalDate, allDay: Boolean,
+        start: String, end: String, nextDay: Boolean, title: String, description: String
+    ): Long? {
         val v = ContentValues()
         v.put(CalendarContract.Events.CALENDAR_ID, calId)
         v.put(CalendarContract.Events.TITLE, title)
         v.put(CalendarContract.Events.DESCRIPTION, description)
-        if (d.allDay) {
+        if (allDay) {
             v.put(CalendarContract.Events.ALL_DAY, 1)
             v.put(CalendarContract.Events.EVENT_TIMEZONE, "UTC")
             v.put(CalendarContract.Events.DTSTART, date.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli())
@@ -252,9 +255,9 @@ object CalendarHelper {
             v.put(CalendarContract.Events.AVAILABILITY, CalendarContract.Events.AVAILABILITY_FREE)
         } else {
             val zone = ZoneId.systemDefault()
-            val st = LocalTime.parse(d.start)
-            val en = LocalTime.parse(d.end)
-            val endDate = if (!en.isAfter(st)) date.plusDays(1) else date
+            val st = LocalTime.parse(start)
+            val en = LocalTime.parse(end)
+            val endDate = if (nextDay || !en.isAfter(st)) date.plusDays(1) else date
             v.put(CalendarContract.Events.ALL_DAY, 0)
             v.put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().id)
             v.put(CalendarContract.Events.DTSTART, ZonedDateTime.of(date, st, zone).toInstant().toEpochMilli())

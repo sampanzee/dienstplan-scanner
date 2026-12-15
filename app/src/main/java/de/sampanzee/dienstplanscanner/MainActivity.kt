@@ -346,24 +346,33 @@ fun ReviewScreen(
                     if (e.cell.day > ym.lengthOfMonth()) continue
                     val date = LocalDate.of(scan.year, scan.month, e.cell.day)
                     val key = date.toString()
-                    ids[key]?.let { CalendarHelper.delete(ctx, it) }
+                    ids[key]?.forEach { CalendarHelper.delete(ctx, it) }
                     ids.remove(key)
                     val d = byId[e.dienstId ?: ""] ?: continue
                     if (e.skip) continue
                     learned = learned.map { if (it.id == d.id) Store.addSample(it, e.cell.features, e.cell.timeVec, e.cell.icon) else it }
                     if (!d.enabled) continue
-                    val title = if (e.extra.isNotBlank()) "${d.name} ${e.extra}" else d.name
+                    val suffix = if (e.extra.isNotBlank()) " ${e.extra}" else ""
                     val desc = buildString {
                         if (e.wish) append("Wunschdienst\n")
                         append("Eingetragen mit dem Dienstplan-Scanner")
                     }
+                    val newIds = mutableListOf<Long>()
                     try {
-                        val id = CalendarHelper.insert(ctx, Store.calendarId, date, d, title, desc)
-                        if (id != null) {
-                            ids[key] = id; count++
+                        if (d.allDay) {
+                            CalendarHelper.insert(ctx, Store.calendarId, date, true, "00:00", "00:00", false, d.name + suffix, desc)
+                                ?.let { newIds += it }
+                        } else {
+                            for (p in d.parts()) {
+                                CalendarHelper.insert(ctx, Store.calendarId, date, false, p.start, p.end, p.nextDay, p.title + suffix, desc)
+                                    ?.let { newIds += it }
+                            }
                         }
                     } catch (ex: Exception) {
                         // einzelner Fehler: weiter mit den anderen Tagen
+                    }
+                    if (newIds.isNotEmpty()) {
+                        ids[key] = newIds; count += newIds.size
                     }
                 }
                 Store.saveEventIds(ids)
@@ -776,11 +785,22 @@ fun DienstEditDialog(
     var start by remember { mutableStateOf(initial?.start ?: "08:00") }
     var end by remember { mutableStateOf(initial?.end ?: "16:00") }
     var enabled by remember { mutableStateOf(initial?.enabled ?: true) }
+    var nextDay by remember { mutableStateOf(initial?.endNextDay ?: false) }
+    var part2 by remember { mutableStateOf(initial?.part2 ?: false) }
+    var name2 by remember { mutableStateOf(initial?.name2 ?: "Bereitschaft") }
+    var start2 by remember { mutableStateOf(initial?.start2 ?: "16:00") }
+    var end2 by remember { mutableStateOf(initial?.end2 ?: "08:00") }
+    var nextDay2 by remember { mutableStateOf(initial?.end2NextDay ?: false) }
     var clearSamples by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     val st = normalizeTime(start)
     val en = normalizeTime(end)
-    val valid = name.isNotBlank() && (allDay || (st != null && en != null))
+    val st2 = normalizeTime(start2)
+    val en2 = normalizeTime(end2)
+    val valid = name.isNotBlank() && (allDay || (st != null && en != null && (!part2 || (st2 != null && en2 != null))))
+    // Ende vor/gleich Beginn -> zwingend naechster Tag
+    val forcedNext = st != null && en != null && en <= st
+    val forcedNext2 = st2 != null && en2 != null && en2 <= st2
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -806,10 +826,40 @@ fun DienstEditDialog(
                             singleLine = true, isError = en == null, modifier = Modifier.weight(1f)
                         )
                     }
-                    Text(
-                        "Uhrzeit z. B. 8:00 oder 16:30. Ist das Ende früher als der Beginn, endet der Dienst am nächsten Tag.",
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Ende erst am nächsten Tag", Modifier.weight(1f))
+                        Switch(checked = forcedNext || nextDay, onCheckedChange = { nextDay = it }, enabled = !forcedNext)
+                    }
+                    Text("Uhrzeit z. B. 8:00 oder 16:30.", style = MaterialTheme.typography.bodySmall)
+                    HorizontalDivider()
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Geteilter Dienst")
+                            Text("z. B. Frühdienst, Pause, dann Bereitschaft", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(checked = part2, onCheckedChange = { part2 = it })
+                    }
+                    if (part2) {
+                        OutlinedTextField(
+                            value = name2, onValueChange = { name2 = it },
+                            label = { Text("Name 2. Teil im Kalender") }, singleLine = true, modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = start2, onValueChange = { start2 = it }, label = { Text("Beginn") },
+                                singleLine = true, isError = st2 == null, modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = end2, onValueChange = { end2 = it }, label = { Text("Ende") },
+                                singleLine = true, isError = en2 == null, modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Ende erst am nächsten Tag", Modifier.weight(1f))
+                            Switch(checked = forcedNext2 || nextDay2, onCheckedChange = { nextDay2 = it }, enabled = !forcedNext2)
+                        }
+                        Text("Beide Teile werden als eigene Termine eingetragen.", style = MaterialTheme.typography.bodySmall)
+                    }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("In den Kalender eintragen", Modifier.weight(1f))
@@ -836,6 +886,12 @@ fun DienstEditDialog(
                         start = st ?: base.start,
                         end = en ?: base.end,
                         enabled = enabled,
+                        endNextDay = nextDay && !forcedNext,
+                        part2 = part2 && !allDay,
+                        name2 = name2.trim(),
+                        start2 = st2 ?: base.start2,
+                        end2 = en2 ?: base.end2,
+                        end2NextDay = nextDay2 && !forcedNext2,
                         samples = if (clearSamples) emptyList() else base.samples,
                         thumb = if (clearSamples) null else base.thumb
                     )

@@ -18,6 +18,14 @@ data class Dienst(
     val start: String = "08:00",
     val end: String = "16:00",
     val enabled: Boolean = true,
+    /** Ende erst am Folgetag (wird automatisch angenommen, wenn das Ende nicht nach dem Beginn liegt). */
+    val endNextDay: Boolean = false,
+    /** Geteilter Dienst: zweiter Teil, z. B. Bereitschaft am Nachmittag bis zum naechsten Morgen. */
+    val part2: Boolean = false,
+    val name2: String = "Bereitschaft",
+    val start2: String = "16:00",
+    val end2: String = "08:00",
+    val end2NextDay: Boolean = false,
     /** Gelernte Merkmale (Farbverteilung) der Symbole dieses Dienstes. */
     val samples: List<FloatArray> = emptyList(),
     /** Gelernte Muster der Uhrzeiten im Symbol. */
@@ -25,7 +33,22 @@ data class Dienst(
     /** Kleines Vorschaubild des Symbols (PNG, Base64). */
     val thumb: String? = null
 ) {
-    fun timeText(): String = if (allDay) "ganztägig" else "$start – $end" + if (end <= start) " (+1 Tag)" else ""
+    /** Ein Zeitabschnitt, der als eigener Kalendertermin eingetragen wird. */
+    data class Part(val title: String, val start: String, val end: String, val nextDay: Boolean)
+
+    fun parts(): List<Part> {
+        if (allDay) return emptyList()
+        val list = mutableListOf(Part(name, start, end, endNextDay || end <= start))
+        if (part2) list += Part(name2.ifBlank { "$name Teil 2" }, start2, end2, end2NextDay || end2 <= start2)
+        return list
+    }
+
+    fun timeText(): String {
+        if (allDay) return "ganztägig"
+        return parts().mapIndexed { i, p ->
+            (if (i > 0) "${p.title} " else "") + "${p.start} – ${p.end}" + if (p.nextDay) " (+1 Tag)" else ""
+        }.joinToString(", ")
+    }
 }
 
 object Store {
@@ -84,6 +107,12 @@ object Store {
                     start = o.optString("start", "08:00"),
                     end = o.optString("end", "16:00"),
                     enabled = o.optBoolean("enabled", true),
+                    endNextDay = o.optBoolean("endNextDay", false),
+                    part2 = o.optBoolean("part2", false),
+                    name2 = o.optString("name2", "Bereitschaft"),
+                    start2 = o.optString("start2", "16:00"),
+                    end2 = o.optString("end2", "08:00"),
+                    end2NextDay = o.optBoolean("end2NextDay", false),
                     samples = samples,
                     timeSamples = timeSamples,
                     thumb = if (o.has("thumb")) o.getString("thumb") else null
@@ -104,6 +133,12 @@ object Store {
             o.put("start", d.start)
             o.put("end", d.end)
             o.put("enabled", d.enabled)
+            o.put("endNextDay", d.endNextDay)
+            o.put("part2", d.part2)
+            o.put("name2", d.name2)
+            o.put("start2", d.start2)
+            o.put("end2", d.end2)
+            o.put("end2NextDay", d.end2NextDay)
             val sArr = JSONArray()
             for (s in d.samples) {
                 val f = JSONArray()
@@ -131,16 +166,19 @@ object Store {
     }
 
     /** Termin-IDs, die diese App angelegt hat (Datum -> Termin-ID). */
-    fun eventIds(): MutableMap<String, Long> {
+    fun eventIds(): MutableMap<String, MutableList<Long>> {
         val o = JSONObject(prefs.getString("events", "{}") ?: "{}")
-        val map = mutableMapOf<String, Long>()
-        for (k in o.keys()) map[k] = o.getLong(k)
+        val map = mutableMapOf<String, MutableList<Long>>()
+        for (k in o.keys()) {
+            val arr = o.optJSONArray(k)
+            map[k] = if (arr != null) MutableList(arr.length()) { arr.getLong(it) } else mutableListOf(o.getLong(k))
+        }
         return map
     }
 
-    fun saveEventIds(map: Map<String, Long>) {
+    fun saveEventIds(map: Map<String, List<Long>>) {
         val o = JSONObject()
-        for ((k, v) in map) o.put(k, v)
+        for ((k, v) in map) if (v.isNotEmpty()) o.put(k, JSONArray(v))
         prefs.edit().putString("events", o.toString()).apply()
     }
 
